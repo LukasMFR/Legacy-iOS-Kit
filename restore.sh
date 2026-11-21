@@ -4842,8 +4842,30 @@ ipsw_prepare_ios4multipart() {
         bootargs="pio-error=0 -v"
     fi
     [[ -n $device_bootargs ]] && bootargs+=" $device_bootargs"
+
+    # Experimental iPad Keyboard Dock A1359 workaround for iPod4,1.
+    # The iOS 4.1 DRA v6 multipart path places the patched iBoot in iBoot2.img3,
+    # not in the iPad1,1-specific saved iBoot3. Never reuse that iBoot3 repair.
+    # Preserve explicit verbose/custom bootargs and every other restore target.
+    local ipod4_keyboarddock_clean=0
+    if [[ $device_type == "iPod4,1" && $device_target_vers == "4.1" &&
+          $device_target_build == "8B117" && $device_target_drav6 == 1 &&
+          $device_target_powder == 1 && $device_base_vers == "6.1.6" &&
+          $device_base_build == "10B500" && $ipsw_verbose != 1 &&
+          -z $device_bootargs ]]; then
+        bootargs="pio-error=0"
+        ipod4_keyboarddock_clean=1
+        log "iPod4,1 iOS 4.1 DRA v6 Keyboard Dock experiment: clean iBoot2 bootargs"
+    fi
+
     ExtraArr+=("-b" "$bootargs")
     patch_iboot "${ExtraArr[@]}"
+    if [[ $ipod4_keyboarddock_clean == 1 ]]; then
+        # Validate the newly patched plain-text iBoot before packing into NOR.
+        [[ -s iBoot.pwned ]] || error "iPod4,1 Keyboard Dock: patched iBoot is missing"
+        strings -a iBoot.pwned | grep -Fqx "pio-error=0" ||
+            error "iPod4,1 Keyboard Dock: expected clean bootargs missing from iBoot"
+    fi
 
     if [[ $device_type == "iPad1,1" && $target_vers_maj == 3 ]]; then
         cp iBoot ../saved/iPad1,1/iBoot3_$device_ecid
