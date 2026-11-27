@@ -9183,8 +9183,11 @@ menu_ipa() {
     local back
 
     ipa_path=
+    ipa_files=()
+    ipa_delay=2
     while [[ -z "$mode" && -z "$back" ]]; do
         menu_items=("Select IPA")
+        [[ $1 == "Install IPA"* ]] && menu_items+=("Select IPA Folder")
         menu_print_info
         if [[ $1 == "Install IPA (appinst)" ]]; then
             print "* Make sure that appinst and OpenSSH are installed on your device."
@@ -9207,20 +9210,23 @@ menu_ipa() {
             fi
         fi
         echo
-        if [[ -n $ipa_path ]]; then
-            print "* Selected IPA: $ipa_path"
-            if [[ $1 == "Sideload"* ]]; then
+        if [[ $1 == "Sideload"* ]]; then
+            if [[ -n $ipa_path ]]; then
+                print "* Selected IPA: $ipa_path"
                 menu_items+=("Install IPA using Plumesign")
             else
-                menu_items+=("Install IPA")
+                print "* Select IPA file to install"
             fi
-        elif [[ $1 == "Install"* ]]; then
-            print "* Select IPA file(s) to install (multiple selection)"
-        else
-            print "* Select IPA file to install"
-        fi
-        if [[ $1 == "Sideload"* ]]; then
             menu_items+=("Manage Plumesign Accounts")
+        else
+            if (( ${#ipa_files[@]} )); then
+                print "* Selected IPA files: ${#ipa_files[@]}"
+                print "* Delay between installs: ${ipa_delay}s"
+                menu_items+=("Install IPA")
+            else
+                print "* Select IPA file(s) to install (multiple selection)"
+            fi
+            menu_items+=("Set Install Delay")
         fi
         menu_items+=("Go Back")
         echo
@@ -9229,7 +9235,17 @@ menu_ipa() {
         select_option "${menu_items[@]}"
         selected="${menu_items[$?]}"
         case $selected in
-            "Select IPA" ) menu_ipa_browse;;
+            "Select IPA" ) menu_ipa_browse "$1";;
+            "Select IPA Folder" ) menu_ipa_folder;;
+            "Set Install Delay" )
+                local delay
+                read -p "$(input 'Delay between installations (0-30 seconds): ')" delay
+                if [[ $delay =~ ^[0-9]+$ ]] && (( delay <= 30 )); then
+                    ipa_delay="$delay"
+                else
+                    warn "Invalid delay. Enter a number between 0 and 30."
+                fi
+            ;;
             "Install IPA" )
                 if [[ $1 == "Install IPA (ideviceinstaller)" ]]; then
                     device_ideviceinstaller
@@ -9368,12 +9384,55 @@ menu_zenity_check() {
 }
 
 menu_ipa_browse() {
-    local newpath
+    local newpath path
+    local -a selected_files=()
     input "Select your IPA file(s) in the file selection window."
     menu_zenity_check
-    newpath="$($zenity --file-selection --multiple --file-filter='IPA | *.ipa' --title="Select IPA file(s)")"
-    [[ -z "$newpath" ]] && read -p "$(input "Enter path to IPA file (or press Enter/Return or Ctrl+C to cancel): ")" newpath
-    ipa_path="$newpath"
+    if [[ $1 == "Sideload"* ]]; then
+        newpath="$($zenity --file-selection --file-filter='IPA | *.ipa *.IPA' --title="Select IPA file")"
+    else
+        newpath="$($zenity --file-selection --multiple --separator=$'\n' --file-filter='IPA | *.ipa *.IPA' --title="Select IPA file(s)")"
+    fi
+    [[ -z "$newpath" ]] && read -p "$(input "Enter path to IPA file (or press Enter/Return to cancel): ")" newpath
+    [[ -z "$newpath" ]] && return
+    if [[ $1 == "Sideload"* ]]; then
+        if [[ -f $newpath ]]; then
+            ipa_path="$newpath"
+        else
+            warn "IPA file not found: $newpath"
+        fi
+        return
+    fi
+    while IFS= read -r path; do
+        if [[ -f $path && $path == *.[iI][pP][aA] ]]; then
+            selected_files+=("$path")
+        else
+            warn "Skipping invalid IPA: $path"
+        fi
+    done <<< "$newpath"
+    (( ${#selected_files[@]} )) && ipa_files=("${selected_files[@]}")
+}
+
+menu_ipa_folder() {
+    local folder path
+    local -a selected_files=()
+    input "Select a folder containing IPA files."
+    menu_zenity_check
+    folder="$($zenity --file-selection --directory --title="Select IPA folder")"
+    [[ -z "$folder" ]] && read -p "$(input "Enter path to IPA folder (or press Enter/Return to cancel): ")" folder
+    [[ -z "$folder" ]] && return
+    if [[ ! -d $folder ]]; then
+        warn "Folder not found: $folder"
+        return
+    fi
+    for path in "$folder"/*.[iI][pP][aA]; do
+        [[ -f $path ]] && selected_files+=("$path")
+    done
+    if (( ${#selected_files[@]} )); then
+        ipa_files=("${selected_files[@]}")
+    else
+        warn "No IPA files found in: $folder"
+    fi
 }
 
 menu_shsh() {
@@ -12651,16 +12710,30 @@ device_enter_ramdisk_menu() {
 }
 
 device_ideviceinstaller() {
+    local i current=0 failed=0 total=${#ipa_files[@]}
+    (( total > 0 )) || return 1
     device_pair
     log "Installing selected IPA(s) to device using ideviceinstaller..."
-    IFS='|' read -r -a ipa_files <<< "$ipa_path"
     for i in "${ipa_files[@]}"; do
-        log "Installing: $i"
-        $ideviceinstaller install "$i"
+        (( current++ ))
+        log "Installing ($current/$total): ${i##*/}"
+        if [[ ! -f $i ]]; then
+            warn "IPA file not found: $i"
+            (( failed++ ))
+        elif ! $ideviceinstaller install "$i"; then
+            warn "Installation failed: ${i##*/}"
+            (( failed++ ))
+        fi
+        (( current < total && ipa_delay > 0 )) && sleep "$ipa_delay"
     done
+    print "* Installation complete: $(( total - failed )) succeeded, $failed failed."
+    (( failed == 0 ))
 }
 
 device_appinst() {
+    local i current=0 failed=0 total=${#ipa_files[@]}
+    local remote iproxy_pid
+    (( total > 0 )) || return 1
     device_iproxy no-logging
     device_ssh_message
     device_sshpass
@@ -12668,19 +12741,30 @@ device_appinst() {
     $ssh -p $ssh_port root@127.0.0.1 "appinst >/dev/null"
     if [[ $? != 6 ]]; then
         warn "appinst not detected. Please install appinst and OpenSSH first before using this option."
-        kill $iproxy_pid
-        return
+        [[ -n $iproxy_pid ]] && kill "$iproxy_pid" 2>/dev/null
+        return 1
     fi
     log "Installing selected IPA(s) to device using appinst..."
-    IFS='|' read -r -a ipa_files <<< "$ipa_path"
     for i in "${ipa_files[@]}"; do
-        local app="$(basename "$i")"
-        log "Transferring: $app"
-        $scp -P $ssh_port "$i" root@127.0.0.1:/tmp
-        log "Installing: $app"
-        $ssh -t -p $ssh_port root@127.0.0.1 "appinst '/tmp/$app'; rm '/tmp/$app'"
+        (( current++ ))
+        remote="/tmp/legacy-ios-kit-$$-$current.ipa"
+        log "Installing ($current/$total): ${i##*/}"
+        if [[ ! -f $i ]]; then
+            warn "IPA file not found: $i"
+            (( failed++ ))
+        elif ! $scp -P $ssh_port "$i" "root@127.0.0.1:$remote"; then
+            warn "Transfer failed: ${i##*/}"
+            (( failed++ ))
+            $ssh -p $ssh_port root@127.0.0.1 "rm -f '$remote'" >/dev/null 2>&1
+        elif ! $ssh -t -p $ssh_port root@127.0.0.1 "appinst '$remote'; result=\$?; rm -f '$remote'; exit \$result"; then
+            warn "Installation failed: ${i##*/}"
+            (( failed++ ))
+        fi
+        (( current < total && ipa_delay > 0 )) && sleep "$ipa_delay"
     done
-    kill $iproxy_pid
+    [[ -n $iproxy_pid ]] && kill "$iproxy_pid" 2>/dev/null
+    print "* Installation complete: $(( total - failed )) succeeded, $failed failed."
+    (( failed == 0 ))
 }
 
 device_plumesign() {
